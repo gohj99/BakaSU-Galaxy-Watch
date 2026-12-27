@@ -9,8 +9,10 @@
 #include "klog.h" // IWYU pragma: keep
 #include "linux/cpumask.h"
 #include "linux/gfp.h" // IWYU pragma: keep
+#include "linux/mm.h"
 #include "linux/uaccess.h"
 #include "linux/stop_machine.h"
+#include "linux/vmalloc.h"
 #include "asm/cacheflush.h"
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 8, 0)
@@ -165,13 +167,22 @@ struct patch_text_info {
     atomic_t cpu_count;
     int flags;
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 8, 0)
     void *vmap_base;
     void *writable_addr;
-#endif
 };
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 8, 0)
+/*
+ * Samsung's 6.6 Galaxy Watch kernels map the kernel text in a PMD sized
+ * direct map.  The traditional set_fixmap_offset() writer can enter the
+ * hypervisor protected mapping and never return; on L320 this leaves the
+ * stop_machine migration thread stuck until the software watchdog reboots
+ * the watch.  Map the physical page through a private vmap instead.  This
+ * also handles PMD huge mappings because the physical address came from the
+ * page table walk above rather than vmalloc_to_page().
+ *
+ * Keep this path available on every supported ARM64 kernel.  The original
+ * fixmap writer is an explicit opt-in fallback for kernels that require it.
+ */
 static int ksu_prepare_patch_vmap(struct patch_text_info *info)
 {
     unsigned long addr = (unsigned long)info->dst;
@@ -220,9 +231,7 @@ static int ksu_prepare_patch_vmap(struct patch_text_info *info)
 
     return 0;
 }
-#endif
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 8, 0)
 static int ksu_patch_text_nosync_vmap(struct patch_text_info *info)
 {
     void *dst = info->dst;
@@ -252,8 +261,6 @@ static int ksu_patch_text_nosync_vmap(struct patch_text_info *info)
     pr_info("patch result=%d\n", ret);
     return ret;
 }
-#else
-
 // Implementation of arbitrary kernel address modification.
 // We could certainly modify the PTE of the target address to make it writable,
 // but this would violate the protection mechanisms of some vendor components
@@ -272,7 +279,7 @@ static int ksu_patch_text_nosync_vmap(struct patch_text_info *info)
 // not a big problem because we are in stop_machine.
 // ^1: https://github.com/NothingOSS/android_kernel_device_modules_6.1_nothing_mt6878/blob/957dac185efe46cbf6336b0fff9516d84c8cd78f/drivers/misc/mediatek/mkp/mkp_main.c#L29
 // ^2: https://github.com/torvalds/linux/commit/c0eb315ad9719e41ce44708455cc69df7ac9f3f8
-static int ksu_patch_text_nosync(void *dst, void *src, size_t len, int flags)
+static int ksu_patch_text_nosync_fixmap(void *dst, void *src, size_t len, int flags)
 {
     pr_info("patch dst=0x%lx src=0x%lx len=%ld\n", (unsigned long)dst, (unsigned long)src, len);
 
@@ -316,8 +323,6 @@ err:
     return ret;
 }
 
-#endif
-
 static int ksu_patch_text_cb(void *arg)
 {
     struct patch_text_info *pp = arg;
@@ -329,11 +334,10 @@ static int ksu_patch_text_cb(void *arg)
 
     /* The last CPU becomes master */
     if (atomic_inc_return(&pp->cpu_count) == num_online_cpus()) {
-#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 8, 0)
-        ret = ksu_patch_text_nosync_vmap(pp);
-#else
-        ret = ksu_patch_text_nosync(dst, src, len, flags);
-#endif
+        if (pp->writable_addr)
+            ret = ksu_patch_text_nosync_vmap(pp);
+        else
+            ret = ksu_patch_text_nosync_fixmap(dst, src, len, flags);
         /* Notify other processors with an additional increment. */
         atomic_inc(&pp->cpu_count);
     } else {
@@ -353,26 +357,27 @@ int ksu_patch_text(void *dst, void *src, size_t len, int flags)
         .len = len,
         .cpu_count = ATOMIC_INIT(0),
         .flags = flags,
-#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 8, 0)
         .vmap_base = NULL,
         .writable_addr = NULL,
-#endif
     };
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 8, 0)
-    int ret;
-
-    ret = ksu_prepare_patch_vmap(&info);
-    if (ret)
+    /* Prefer the private vmap alias.  A Samsung vendor kernel may reject the
+     * alias for a protected page; only then use the historical fixmap path. */
+    if (ksu_prepare_patch_vmap(&info) == 0) {
+        int ret = stop_machine(ksu_patch_text_cb, &info, cpu_online_mask);
+        vunmap(info.vmap_base);
         return ret;
+    }
 
-    ret = stop_machine(ksu_patch_text_cb, &info, cpu_online_mask);
-
-    vunmap(info.vmap_base);
-
-    return ret;
-#else
+    /* Do not enter the old writer by default.  On Samsung 6.6 Watch kernels
+     * that path can wedge a migration thread indefinitely; a clean module
+     * failure is recoverable while a watchdog reset loses the whole root. */
+#ifdef CONFIG_KSU_ARM64_FIXMAP_FALLBACK
+    pr_warn("vmap patch alias unavailable; falling back to fixmap writer\n");
     return stop_machine(ksu_patch_text_cb, &info, cpu_online_mask);
+#else
+    pr_err("vmap patch alias unavailable; refusing unsafe fixmap writer\n");
+    return -EOPNOTSUPP;
 #endif
 }
 

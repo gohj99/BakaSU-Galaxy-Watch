@@ -6,6 +6,7 @@
 #include <linux/mutex.h>
 #include <linux/version.h>
 #include <linux/compat.h>
+#include <linux/kprobes.h>
 #include <asm/cacheflush.h>
 #include "infra/symbol_resolver.h"
 #include "../patch_memory.h"
@@ -26,6 +27,9 @@ int ksu_dispatcher_nr = -1;
 syscall_fn_t *ksu_compat_syscall_table = NULL;
 int ksu_compat_dispatcher_nr = -1;
 #endif
+
+/* Route the NI slot at its wrapper instead of modifying sys_call_table. */
+static bool ksu_dispatcher_probe_registered;
 
 long __nocfi ksu_call_syscall(int nr, const struct pt_regs *regs)
 {
@@ -346,10 +350,62 @@ compat:
 #endif
 }
 
+static int ksu_dispatcher_kprobe_pre_handler(struct kprobe *p, struct pt_regs *regs)
+{
+    /* __arm64_sys_ni_syscall receives the user syscall frame in x0. */
+    struct pt_regs *syscall_regs = (struct pt_regs *)regs->regs[0];
+    int syscallno;
+
+    if (!syscall_regs)
+        return 0;
+
+    syscallno = READ_ONCE(syscall_regs->syscallno);
+    if (syscallno != READ_ONCE(ksu_dispatcher_nr)) {
+#ifdef CONFIG_COMPAT
+        if (syscallno != READ_ONCE(ksu_compat_dispatcher_nr))
+            return 0;
+#else
+        return 0;
+#endif
+    }
+
+    /* Preserve x0 (the syscall frame) and the caller's LR for the dispatcher. */
+    regs->pc = (unsigned long)ksu_syscall_dispatcher;
+    return 1;
+}
+
+static struct kprobe ksu_dispatcher_probe = {
+    .symbol_name = "__arm64_sys_ni_syscall",
+    .pre_handler = ksu_dispatcher_kprobe_pre_handler,
+};
+
+static int ksu_register_dispatcher_probe(void)
+{
+    int ret;
+
+    ret = register_kprobe(&ksu_dispatcher_probe);
+    if (ret) {
+        pr_err("failed to register NI syscall dispatcher kprobe: %d\n", ret);
+        return ret;
+    }
+
+    ksu_dispatcher_probe_registered = true;
+    pr_info("NI syscall dispatcher kprobe registered (native=%d compat=%d)\n", ksu_dispatcher_nr,
+#ifdef CONFIG_COMPAT
+            ksu_compat_dispatcher_nr
+#else
+            -1
+#endif
+    );
+    return 0;
+}
+
 // Register a handler into the dispatcher's routing table.
 // Does not modify the syscall table — the dispatcher slot is shared by all hooks.
 int ksu_register_syscall_hook(int nr, ksu_syscall_hook_fn fn)
 {
+    if (!READ_ONCE(ksu_dispatcher_probe_registered))
+        return -EOPNOTSUPP;
     if (nr < 0 || nr >= __NR_syscalls)
         return -EINVAL;
     if (READ_ONCE(syscall_hooks[nr])) {
@@ -366,6 +422,8 @@ int ksu_register_syscall_hook(int nr, ksu_syscall_hook_fn fn)
 // Does not modify the compat syscall table — the dispatcher slot is shared by all hooks.
 int ksu_register_compat_syscall_hook(int nr, ksu_syscall_hook_fn fn)
 {
+    if (!READ_ONCE(ksu_dispatcher_probe_registered))
+        return -EOPNOTSUPP;
     if (nr < 0 || nr >= __NR_compat_syscalls)
         return -EINVAL;
     if (READ_ONCE(compat_syscall_hooks[nr])) {
@@ -419,58 +477,63 @@ bool ksu_has_compat_syscall_hook(int nr)
 void __init ksu_syscall_hook_init(void)
 {
     int ni_slot;
+    int native_slot = -1;
+    int compat_slot = -1;
 
     memset(syscall_hooks, 0, sizeof(syscall_hooks));
 
     ksu_syscall_table = (syscall_fn_t *)ksu_resolve_symbol_for_functable_hook("sys_call_table");
     pr_info("sys_call_table=0x%lx", (unsigned long)ksu_syscall_table);
 
-    if (!ksu_syscall_table) {
-#ifdef CONFIG_COMPAT
-        goto init_compat_dispatcher;
-#else
-        return;
-#endif
+    if (ksu_syscall_table && ksu_find_ni_syscall_slots(&ni_slot, 1) > 0) {
+        native_slot = ni_slot;
+        ksu_dispatcher_nr = ni_slot;
+    } else {
+        pr_warn("native NI syscall slot unavailable\n");
     }
 
-    // Find one ni_syscall slot for the dispatcher
-    if (ksu_find_ni_syscall_slots(&ni_slot, 1) < 1) {
-        pr_err("failed to find ni_syscall slot for dispatcher\n");
 #ifdef CONFIG_COMPAT
-        goto init_compat_dispatcher;
-#else
-        return;
-#endif
-    }
-
-    ksu_dispatcher_nr = ni_slot;
-    ksu_syscall_table_hook(ksu_dispatcher_nr, (syscall_fn_t)ksu_syscall_dispatcher, NULL);
-    pr_info("dispatcher installed at slot %d\n", ksu_dispatcher_nr);
-#ifdef CONFIG_COMPAT
-init_compat_dispatcher:
     memset(compat_syscall_hooks, 0, sizeof(compat_syscall_hooks));
 
     ksu_compat_syscall_table = (syscall_fn_t *)ksu_resolve_symbol_for_functable_hook("compat_sys_call_table");
     pr_info("compat_sys_call_table=0x%lx", (unsigned long)ksu_compat_syscall_table);
 
-    if (!ksu_compat_syscall_table)
-        return;
+    if (ksu_compat_syscall_table && ksu_compat_find_ni_syscall_slots(&ni_slot, 1) > 0) {
+        compat_slot = ni_slot;
+        ksu_compat_dispatcher_nr = ni_slot;
+    } else {
+        pr_warn("compat NI syscall slot unavailable\n");
+    }
+#endif
 
-    // Find one ni_syscall slot for the dispatcher
-    if (ksu_compat_find_ni_syscall_slots(&ni_slot, 1) < 1) {
-        pr_err("failed to find ni_syscall slot for compat dispatcher\n");
+    if (native_slot < 0
+#ifdef CONFIG_COMPAT
+        && compat_slot < 0
+#endif
+    ) {
+        pr_err("no NI syscall slot available for dispatcher\n");
         return;
     }
 
-    ksu_compat_dispatcher_nr = ni_slot;
-    ksu_compat_syscall_table_hook(ksu_compat_dispatcher_nr, (syscall_fn_t)ksu_syscall_dispatcher, NULL);
-    pr_info("compat dispatcher installed at slot %d\n", ksu_compat_dispatcher_nr);
+    if (ksu_register_dispatcher_probe()) {
+        ksu_dispatcher_nr = -1;
+#ifdef CONFIG_COMPAT
+        ksu_compat_dispatcher_nr = -1;
 #endif
+        pr_err("dispatcher unavailable; syscall table was left untouched\n");
+        return;
+    }
 }
 
 void __exit ksu_syscall_hook_exit(void)
 {
     int i;
+
+    if (ksu_dispatcher_probe_registered) {
+        unregister_kprobe(&ksu_dispatcher_probe);
+        ksu_dispatcher_probe_registered = false;
+        pr_info("NI syscall dispatcher kprobe unregistered\n");
+    }
 
     if (!ksu_syscall_table)
         goto reset_compat_syscall;

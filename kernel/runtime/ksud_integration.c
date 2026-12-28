@@ -89,11 +89,11 @@ static void stop_execve_hook(void);
 
     static void stop_init_rc_hook(void)
     {
-        ksu_syscall_table_unhook(__NR_read);
-        ksu_syscall_table_unhook(__NR_fstat);
+        ksu_unregister_syscall_hook(__NR_read);
+        ksu_unregister_syscall_hook(__NR_fstat);
         #if defined(CONFIG_COMPAT) && defined(__aarch64__)
-            ksu_compat_syscall_table_unhook(ksu_get_compat_syscall_no(read));
-            ksu_compat_syscall_table_unhook(ksu_get_compat_syscall_no(fstat64));
+            ksu_unregister_compat_syscall_hook(ksu_get_compat_syscall_no(read));
+            ksu_unregister_compat_syscall_hook(ksu_get_compat_syscall_no(fstat64));
         #endif
         pr_info("unregister init_rc syscall hook\n");
         pr_info("stop init_rc_hook!\n");
@@ -1033,11 +1033,7 @@ void ksu_execveat_hook_ksud(const struct pt_regs *regs)
     ksu_execve_hook_ksud_common(filename_user, argv);
 }
 
-static long (*orig_sys_read)(const struct pt_regs *regs);
-#ifdef CONFIG_COMPAT
-static long (*orig_compat_sys_read)(const struct pt_regs *regs);
-#endif
-static long ksu_sys_read(const struct pt_regs *regs)
+static long ksu_sys_read(int nr, const struct pt_regs *regs)
 {
     unsigned int fd = PT_REGS_SYSCALL_PARM1(regs);
     char __user *buf = (char __user *)PT_REGS_USER_PTR(regs, 2);
@@ -1045,23 +1041,10 @@ static long ksu_sys_read(const struct pt_regs *regs)
 
     ksu_handle_sys_read(fd, &buf, &count);
 
-#if defined(__aarch64__) && defined(CONFIG_COMPAT)
-    if (ksu_is_compat_task()) {
-        return orig_compat_sys_read(regs);
-    } else {
-        return orig_sys_read(regs);
-    }
-#else
-    return orig_sys_read(regs);
-#endif
+    return ksu_call_syscall(nr, regs);
 }
 
-static long (*orig_sys_fstat)(const struct pt_regs *regs);
-#ifdef CONFIG_COMPAT
-// Android system use fstat64 for this usecase
-static long (*orig_sys_fstat64)(const struct pt_regs *regs);
-#endif
-static long ksu_sys_fstat(const struct pt_regs *regs)
+static long ksu_sys_fstat(int nr, const struct pt_regs *regs)
 {
     unsigned int fd = PT_REGS_SYSCALL_PARM1(regs);
     void __user *statbuf = PT_REGS_USER_PTR(regs, 2);
@@ -1078,15 +1061,7 @@ static long ksu_sys_fstat(const struct pt_regs *regs)
         fput(file);
     }
 
-#if defined(__aarch64__) && defined(CONFIG_COMPAT)
-    if (ksu_is_compat_task()) {
-        ret = orig_sys_fstat64(regs);
-    } else {
-        ret = orig_sys_fstat(regs);
-    }
-#else
-    ret = orig_sys_fstat(regs);
-#endif
+    ret = ksu_call_syscall(nr, regs);
 
     if (is_rc) {
         void __user *st_size_ptr;
@@ -1154,12 +1129,12 @@ void __init ksu_ksud_init(void)
 #ifdef CONFIG_KSU_TRACEPOINT_HOOK
     int ret;
 
-    ksu_syscall_table_hook(__NR_read, ksu_sys_read, &orig_sys_read);
-    ksu_syscall_table_hook(__NR_fstat, ksu_sys_fstat, &orig_sys_fstat);
+    ksu_register_syscall_hook(__NR_read, ksu_sys_read);
+    ksu_register_syscall_hook(__NR_fstat, ksu_sys_fstat);
 
 #if defined(CONFIG_COMPAT) && defined(__aarch64__)
-    ksu_compat_syscall_table_hook(ksu_get_compat_syscall_no(read), ksu_sys_read, &orig_compat_sys_read);
-    ksu_compat_syscall_table_hook(ksu_get_compat_syscall_no(fstat64), ksu_sys_fstat, &orig_sys_fstat64);
+    ksu_register_compat_syscall_hook(ksu_get_compat_syscall_no(read), ksu_sys_read);
+    ksu_register_compat_syscall_hook(ksu_get_compat_syscall_no(fstat64), ksu_sys_fstat);
 #endif
 
     ret = register_kprobe(&input_event_kp);

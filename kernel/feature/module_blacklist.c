@@ -3,6 +3,7 @@
 #include <linux/string.h>
 
 #ifdef CONFIG_KSU_TRACEPOINT_HOOK
+#include "compat/syscall_no.h"
 #include "hook/syscall_hook.h"
 #endif
 #include "feature/module_blacklist.h"
@@ -37,20 +38,18 @@ void ksu_handle_finit_module(int *result)
 }
 
 #ifdef CONFIG_KSU_TRACEPOINT_HOOK
-static long (*orig_sys_init_module)(const struct pt_regs *regs);
-static long ksu_sys_init_module(const struct pt_regs *regs)
+static long ksu_sys_init_module(int nr, const struct pt_regs *regs)
 {
-    int ret = orig_sys_init_module(regs);
+    int ret = ksu_call_syscall(nr, regs);
 
     ksu_handle_init_module(&ret);
 
     return ret;
 }
 
-static long (*orig_sys_finit_module)(const struct pt_regs *regs);
-static long ksu_sys_finit_module(const struct pt_regs *regs)
+static long ksu_sys_finit_module(int nr, const struct pt_regs *regs)
 {
-    int ret = orig_sys_finit_module(regs);
+    int ret = ksu_call_syscall(nr, regs);
 
     ksu_handle_finit_module(&ret);
 
@@ -91,9 +90,13 @@ void __init ksu_module_blacklist_init(const char *modules)
     pr_info("module_blacklist: blocked modules: %s\n", blacklist);
 
 #ifdef CONFIG_KSU_TRACEPOINT_HOOK
-    ksu_syscall_table_hook(__NR_init_module, ksu_sys_init_module, &orig_sys_init_module);
-    ksu_syscall_table_hook(__NR_finit_module, ksu_sys_finit_module, &orig_sys_finit_module);
-    pr_info("module_blacklist: syscall hooked\n");
+    ksu_register_syscall_hook(__NR_init_module, ksu_sys_init_module);
+    ksu_register_syscall_hook(__NR_finit_module, ksu_sys_finit_module);
+#if defined(CONFIG_COMPAT) && defined(__aarch64__)
+    ksu_register_compat_syscall_hook(ksu_get_compat_syscall_no(init_module), ksu_sys_init_module);
+    ksu_register_compat_syscall_hook(ksu_get_compat_syscall_no(finit_module), ksu_sys_finit_module);
+#endif
+    pr_info("module_blacklist: dispatcher hooks registered\n");
 #endif
 }
 
@@ -107,10 +110,14 @@ void __exit ksu_module_blacklist_exit()
     }
 
 #ifdef CONFIG_KSU_TRACEPOINT_HOOK
-    ksu_syscall_table_unhook(__NR_init_module);
-    ksu_syscall_table_unhook(__NR_finit_module);
+    ksu_unregister_syscall_hook(__NR_init_module);
+    ksu_unregister_syscall_hook(__NR_finit_module);
+#if defined(CONFIG_COMPAT) && defined(__aarch64__)
+    ksu_unregister_compat_syscall_hook(ksu_get_compat_syscall_no(init_module));
+    ksu_unregister_compat_syscall_hook(ksu_get_compat_syscall_no(finit_module));
+#endif
 
-    pr_info("module_blacklist: syscall unhooked!\n");
+    pr_info("module_blacklist: dispatcher hooks unregistered\n");
 #endif
 
     if (blacklist == NULL) {

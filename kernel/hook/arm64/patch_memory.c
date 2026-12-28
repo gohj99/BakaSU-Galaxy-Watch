@@ -9,6 +9,7 @@
 #include "klog.h" // IWYU pragma: keep
 #include "linux/cpumask.h"
 #include "linux/gfp.h" // IWYU pragma: keep
+#include "linux/highmem.h"
 #include "linux/mm.h"
 #include "linux/uaccess.h"
 #include "linux/stop_machine.h"

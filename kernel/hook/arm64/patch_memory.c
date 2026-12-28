@@ -242,8 +242,7 @@ static int ksu_patch_text_nosync_vmap(struct patch_text_info *info)
     void *map = info->writable_addr;
     int ret;
 
-    pr_info("patch dst=0x%lx src=0x%lx len=%zd via vmap: write begin\n",
-            (unsigned long)dst, (unsigned long)src, len);
+    pr_info("patch dst=0x%lx src=0x%lx len=%zd via vmap: write begin\n", (unsigned long)dst, (unsigned long)src, len);
 
     /*
      * A normal memcpy can take an unrecoverable external abort on Samsung's
@@ -251,15 +250,13 @@ static int ksu_patch_text_nosync_vmap(struct patch_text_info *info)
      * write into an error so stop_machine can release the other CPUs.
      */
     ret = copy_to_kernel_nofault(map, src, len);
-    pr_info("patch dst=0x%lx via vmap: write result=%d\n",
-            (unsigned long)dst, ret);
+    pr_info("patch dst=0x%lx via vmap: write result=%d\n", (unsigned long)dst, ret);
     if (ret)
         goto out;
 
     pr_info("patch dst=0x%lx via vmap: compare begin\n", (unsigned long)dst);
     ret = memcmp(map, src, len) == 0 ? 0 : -EFAULT;
-    pr_info("patch dst=0x%lx via vmap: compare result=%d\n",
-            (unsigned long)dst, ret);
+    pr_info("patch dst=0x%lx via vmap: compare result=%d\n", (unsigned long)dst, ret);
 
     if (ret)
         goto out;
@@ -272,11 +269,9 @@ static int ksu_patch_text_nosync_vmap(struct patch_text_info *info)
         ksu_flush_icache((uintptr_t)dst, (uintptr_t)dst + len);
 
     if (flags & KSU_PATCH_TEXT_FLUSH_DCACHE) {
-        pr_info("patch dst=0x%lx via vmap: flush dcache alias begin\n",
-                (unsigned long)dst);
+        pr_info("patch dst=0x%lx via vmap: flush dcache alias begin\n", (unsigned long)dst);
         ksu_flush_dcache(map, len);
-        pr_info("patch dst=0x%lx via vmap: flush dcache alias done\n",
-                (unsigned long)dst);
+        pr_info("patch dst=0x%lx via vmap: flush dcache alias done\n", (unsigned long)dst);
     }
 
 out:
@@ -386,11 +381,9 @@ int ksu_patch_text(void *dst, void *src, size_t len, int flags)
     /* Prefer the private vmap alias.  A Samsung vendor kernel may reject the
      * alias for a protected page; only then use the historical fixmap path. */
     if (ksu_prepare_patch_vmap(&info) == 0) {
-        pr_info("patch stop_machine via vmap begin dst=0x%lx len=%zu\n",
-                (unsigned long)dst, len);
+        pr_info("patch stop_machine via vmap begin dst=0x%lx len=%zu\n", (unsigned long)dst, len);
         int ret = stop_machine(ksu_patch_text_cb, &info, cpu_online_mask);
-        pr_info("patch stop_machine via vmap returned %d dst=0x%lx\n",
-                ret, (unsigned long)dst);
+        pr_info("patch stop_machine via vmap returned %d dst=0x%lx\n", ret, (unsigned long)dst);
         vunmap(info.vmap_base);
         pr_info("patch vmap unmapped dst=0x%lx\n", (unsigned long)dst);
         return ret;
